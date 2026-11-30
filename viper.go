@@ -21,6 +21,7 @@ package viper
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -132,6 +133,8 @@ type Viper struct {
 	allowEmptyEnv       bool
 
 	parents        []string
+	parent         *Viper
+	prefix         string
 	config         map[string]any
 	override       map[string]any
 	defaults       map[string]any
@@ -142,6 +145,12 @@ type Viper struct {
 	typeByDefValue bool
 
 	onConfigChange func(fsnotify.Event)
+
+	watchMu       sync.Mutex
+	watcher       *fsnotify.Watcher
+	watchDone     chan struct{}
+	lastConfigSum [sha256.Size]byte
+	hasConfigSum  bool
 
 	logger *slog.Logger
 
@@ -280,76 +289,151 @@ func WatchConfig() { v.WatchConfig() }
 
 // WatchConfig starts watching a config file for changes.
 func (v *Viper) WatchConfig() {
-	initWG := sync.WaitGroup{}
-	initWG.Add(1)
-	go func() {
-		watcher, err := fsnotify.NewWatcher()
-		if err != nil {
-			v.logger.Error(fmt.Sprintf("failed to create watcher: %s", err))
-			os.Exit(1)
+	// we have to watch the entire directory to pick up renames/atomic saves in a cross-platform way
+	filename, err := v.getConfigFile()
+	if err != nil {
+		v.logger.Error(fmt.Sprintf("get config file: %s", err))
+		return
+	}
+
+	configFile := filepath.Clean(filename)
+	configDir, _ := filepath.Split(configFile)
+	if configDir == "" {
+		configDir = "."
+	}
+	realConfigFile, _ := filepath.EvalSymlinks(filename)
+
+	v.watchMu.Lock()
+	if v.watcher != nil {
+		// Reuse the active watcher. Adding the directory also detects a watcher
+		// that was closed behind our back (for example by a test), so that it
+		// can be rebuilt below.
+		if v.watchDone != nil {
+			select {
+			case <-v.watchDone:
+				v.watcher = nil
+				v.watchDone = nil
+			default:
+			}
 		}
-		defer watcher.Close()
-		// we have to watch the entire directory to pick up renames/atomic saves in a cross-platform way
-		filename, err := v.getConfigFile()
-		if err != nil {
-			v.logger.Error(fmt.Sprintf("get config file: %s", err))
-			initWG.Done()
-			return
+		if v.watcher != nil {
+			if err := v.watcher.Add(configDir); err == nil {
+				v.watchMu.Unlock()
+				return
+			}
+			_ = v.watcher.Close()
+			v.watcher = nil
+			v.watchDone = nil
 		}
+	}
 
-		configFile := filepath.Clean(filename)
-		configDir, _ := filepath.Split(configFile)
-		realConfigFile, _ := filepath.EvalSymlinks(filename)
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		v.watchMu.Unlock()
+		v.logger.Error(fmt.Sprintf("failed to create watcher: %s", err))
+		return
+	}
 
-		eventsWG := sync.WaitGroup{}
-		eventsWG.Add(1)
-		go func() {
-			for {
-				select {
-				case event, ok := <-watcher.Events:
-					if !ok { // 'Events' channel is closed
-						eventsWG.Done()
-						return
-					}
-					currentConfigFile, _ := filepath.EvalSymlinks(filename)
-					// we only care about the config file with the following cases:
-					// 1 - if the config file was modified or created
-					// 2 - if the real path to the config file changed (eg: k8s ConfigMap replacement)
-					if (filepath.Clean(event.Name) == configFile &&
-						(event.Has(fsnotify.Write) || event.Has(fsnotify.Create))) ||
-						(currentConfigFile != "" && currentConfigFile != realConfigFile) {
-						realConfigFile = currentConfigFile
-						err := v.ReadInConfig()
-						if err != nil {
-							v.logger.Error(fmt.Sprintf("read config file: %s", err))
-						}
-						if v.onConfigChange != nil {
-							v.onConfigChange(event)
-						}
-					} else if filepath.Clean(event.Name) == configFile && event.Has(fsnotify.Remove) {
-						eventsWG.Done()
-						return
-					}
+	if err := watcher.Add(configDir); err != nil {
+		_ = watcher.Close()
+		v.watchMu.Unlock()
+		v.logger.Error(fmt.Sprintf("failed to add watcher: %s", err))
+		return
+	}
 
-				case err, ok := <-watcher.Errors:
-					if ok { // 'Errors' channel is not closed
-						v.logger.Error(fmt.Sprintf("watcher error: %s", err))
-					}
-					eventsWG.Done()
-					return
+	done := make(chan struct{})
+	v.watcher = watcher
+	v.watchDone = done
+	v.watchMu.Unlock()
+
+	go v.watchConfig(watcher, done, filename, configFile, configDir, realConfigFile)
+}
+
+func (v *Viper) watchConfig(
+	watcher *fsnotify.Watcher,
+	done chan struct{},
+	filename, configFile, configDir, realConfigFile string,
+) {
+	defer func() {
+		_ = watcher.Close()
+		v.watchMu.Lock()
+		if v.watcher == watcher {
+			v.watcher = nil
+			v.watchDone = nil
+		}
+		v.watchMu.Unlock()
+		close(done)
+	}()
+
+	for {
+		select {
+		case event, ok := <-watcher.Events:
+			if !ok { // 'Events' channel is closed
+				return
+			}
+
+			currentConfigFile, _ := filepath.EvalSymlinks(filename)
+			// we only care about the config file with the following cases:
+			// 1 - if the config file was modified or created
+			// 2 - if the real path to the config file changed (eg: k8s ConfigMap replacement)
+			if (filepath.Clean(event.Name) == configFile &&
+				(event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Rename))) ||
+				(currentConfigFile != "" && currentConfigFile != realConfigFile) {
+				if currentConfigFile != "" {
+					realConfigFile = currentConfigFile
+				}
+				v.reloadConfig(event, configFile)
+			} else if filepath.Clean(event.Name) == configFile && event.Has(fsnotify.Remove) {
+				// Keep watching the directory. A recreated file produces a
+				// Create event, and resetting the hash makes sure it is
+				// treated as a fresh configuration even if its content is
+				// identical to the removed file.
+				v.resetConfigHash()
+				if err := watcher.Add(configDir); err != nil {
+					v.logger.Error(fmt.Sprintf("failed to rebuild watcher: %s", err))
 				}
 			}
-		}()
-		err = watcher.Add(configDir)
-		if err != nil {
-			v.logger.Error(fmt.Sprintf("failed to add watcher: %s", err))
-			initWG.Done()
+
+		case err, ok := <-watcher.Errors:
+			if ok { // 'Errors' channel is not closed
+				v.logger.Error(fmt.Sprintf("watcher error: %s", err))
+			}
 			return
 		}
-		initWG.Done()   // done initializing the watch in this go routine, so the parent routine can move on...
-		eventsWG.Wait() // now, wait for event loop to end in this go-routine...
-	}()
-	initWG.Wait() // make sure that the go routine above fully ended before returning
+	}
+}
+
+func (v *Viper) reloadConfig(event fsnotify.Event, configFile string) {
+	if err := v.ReadInConfig(); err != nil {
+		v.logger.Error(fmt.Sprintf("read config file: %s", err))
+		if v.onConfigChange != nil {
+			v.onConfigChange(event)
+		}
+		return
+	}
+
+	contents, err := afero.ReadFile(v.fs, configFile)
+	if err == nil {
+		sum := sha256.Sum256(contents)
+		v.watchMu.Lock()
+		if v.hasConfigSum && v.lastConfigSum == sum {
+			v.watchMu.Unlock()
+			return
+		}
+		v.lastConfigSum = sum
+		v.hasConfigSum = true
+		v.watchMu.Unlock()
+	}
+
+	if v.onConfigChange != nil {
+		v.onConfigChange(event)
+	}
+}
+
+func (v *Viper) resetConfigHash() {
+	v.watchMu.Lock()
+	v.hasConfigSum = false
+	v.watchMu.Unlock()
 }
 
 // SetConfigFile explicitly defines the path, name and extension of the config file.
@@ -775,13 +859,15 @@ func (v *Viper) Sub(key string) *Viper {
 	}
 
 	if reflect.TypeOf(data).Kind() == reflect.Map {
+		key = strings.ToLower(key)
+		subv.parent = v
+		subv.prefix = v.realKey(key)
 		subv.parents = append([]string(nil), v.parents...)
-		subv.parents = append(subv.parents, strings.ToLower(key))
+		subv.parents = append(subv.parents, key)
 		subv.automaticEnvApplied = v.automaticEnvApplied
 		subv.envPrefix = v.envPrefix
 		subv.envKeyReplacer = v.envKeyReplacer
 		subv.keyDelim = v.keyDelim
-		subv.config = cast.ToStringMap(data)
 		return subv
 	}
 	return nil
@@ -1292,13 +1378,28 @@ func (v *Viper) find(lcaseKey string, flagDefault bool) any {
 		return nil
 	}
 
-	// Config file next
-	val = v.searchIndexableWithPathPrefixes(v.config, path)
-	if val != nil {
-		return val
-	}
-	if nested && v.isPathShadowedInDeepMap(path, v.config) != "" {
-		return nil
+	// Config file next. A Sub is a live view of its parent, so resolve against
+	// the parent instance instead of a snapshot taken when Sub was created.
+	if v.parent != nil {
+		val = v.searchIndexableWithPathPrefixes(v.config, path)
+		if val != nil {
+			return val
+		}
+		if nested && v.isPathShadowedInDeepMap(path, v.config) != "" {
+			return nil
+		}
+		val = v.parent.find(v.prefix+v.keyDelim+lcaseKey, flagDefault)
+		if val != nil {
+			return val
+		}
+	} else {
+		val = v.searchIndexableWithPathPrefixes(v.config, path)
+		if val != nil {
+			return val
+		}
+		if nested && v.isPathShadowedInDeepMap(path, v.config) != "" {
+			return nil
+		}
 	}
 
 	// K/V store next
@@ -1524,6 +1625,11 @@ func (v *Viper) InConfig(key string) bool {
 
 	// if the requested key is an alias, then return the proper key
 	lcaseKey = v.realKey(lcaseKey)
+
+	if v.parent != nil {
+		return v.parent.InConfig(v.prefix + v.keyDelim + lcaseKey)
+	}
+
 	path := strings.Split(lcaseKey, v.keyDelim)
 
 	return v.searchIndexableWithPathPrefixes(v.config, path) != nil
@@ -1974,7 +2080,12 @@ func (v *Viper) AllKeys() []string {
 	m = v.flattenAndMergeMap(m, v.override, "")
 	m = v.mergeFlatMap(m, castMapFlagToMapInterface(v.pflags))
 	m = v.mergeFlatMap(m, castMapStringSliceToMapInterface(v.env))
-	m = v.flattenAndMergeMap(m, v.config, "")
+	if v.parent != nil {
+		m = v.flattenAndMergeMap(m, v.config, "")
+		m = v.mergeParentKeys(m)
+	} else {
+		m = v.flattenAndMergeMap(m, v.config, "")
+	}
 	m = v.flattenAndMergeMap(m, v.kvstore, "")
 	m = v.flattenAndMergeMap(m, v.defaults, "")
 
@@ -1984,6 +2095,35 @@ func (v *Viper) AllKeys() []string {
 		a = append(a, x)
 	}
 	return a
+}
+
+// mergeParentKeys adds the keys of a Sub's parent under its prefix to the
+// given shadow set.
+func (v *Viper) mergeParentKeys(shadow map[string]bool) map[string]bool {
+	prefix := v.prefix + v.keyDelim
+	for _, key := range v.parent.AllKeys() {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+
+		key = strings.TrimPrefix(key, prefix)
+		if key == "" {
+			continue
+		}
+
+		path := strings.Split(key, v.keyDelim)
+		shadowed := false
+		for i := 1; i < len(path); i++ {
+			if shadow[strings.Join(path[0:i], v.keyDelim)] {
+				shadowed = true
+				break
+			}
+		}
+		if !shadowed {
+			shadow[strings.ToLower(key)] = true
+		}
+	}
+	return shadow
 }
 
 // flattenAndMergeMap recursively flattens the given map into a map[string]bool
@@ -2056,8 +2196,21 @@ func (v *Viper) AllSettings() map[string]any {
 
 func (v *Viper) getSettings(keys []string) map[string]any {
 	m := map[string]any{}
+
+	// Write deeper paths first so a parent scalar always wins over keys below
+	// it, regardless of the order in which AllKeys returned them.
+	ordered := append([]string(nil), keys...)
+	slices.SortStableFunc(ordered, func(a, b string) int {
+		aDepth := strings.Count(a, v.keyDelim)
+		bDepth := strings.Count(b, v.keyDelim)
+		if aDepth != bDepth {
+			return bDepth - aDepth
+		}
+		return strings.Compare(a, b)
+	})
+
 	// start from the list of keys, and construct the map one value at a time
-	for _, k := range keys {
+	for _, k := range ordered {
 		value := v.Get(k)
 		if value == nil {
 			// should not happen, since AllKeys() returns only keys holding a value,
