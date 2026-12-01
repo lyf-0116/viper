@@ -131,15 +131,16 @@ type Viper struct {
 	envKeyReplacer      StringReplacer
 	allowEmptyEnv       bool
 
-	parents        []string
-	config         map[string]any
-	override       map[string]any
-	defaults       map[string]any
-	kvstore        map[string]any
-	pflags         map[string]FlagValue
-	env            map[string][]string
-	aliases        map[string]string
-	typeByDefValue bool
+	parents           []string
+	config            map[string]any
+	deletedConfigKeys map[string]struct{}
+	override          map[string]any
+	defaults          map[string]any
+	kvstore           map[string]any
+	pflags            map[string]FlagValue
+	env               map[string][]string
+	aliases           map[string]string
+	typeByDefValue    bool
 
 	onConfigChange func(fsnotify.Event)
 
@@ -162,6 +163,7 @@ func New() *Viper {
 	v.configPermissions = os.FileMode(0o644)
 	v.fs = afero.NewOsFs()
 	v.config = make(map[string]any)
+	v.deletedConfigKeys = make(map[string]struct{})
 	v.parents = []string{}
 	v.override = make(map[string]any)
 	v.defaults = make(map[string]any)
@@ -1292,6 +1294,12 @@ func (v *Viper) find(lcaseKey string, flagDefault bool) any {
 		return nil
 	}
 
+	// A key omitted by the current configuration generation is an explicit
+	// absence at the config layer. It must not fall through to K/V or defaults.
+	if v.isDeletedConfigPath(path) {
+		return nil
+	}
+
 	// Config file next
 	val = v.searchIndexableWithPathPrefixes(v.config, path)
 	if val != nil {
@@ -1526,6 +1534,10 @@ func (v *Viper) InConfig(key string) bool {
 	lcaseKey = v.realKey(lcaseKey)
 	path := strings.Split(lcaseKey, v.keyDelim)
 
+	if v.isDeletedConfigPath(path) {
+		return false
+	}
+
 	return v.searchIndexableWithPathPrefixes(v.config, path) != nil
 }
 
@@ -1609,6 +1621,7 @@ func (v *Viper) ReadInConfig() error {
 	}
 
 	v.config = config
+	v.deletedConfigKeys = make(map[string]struct{})
 	return nil
 }
 
@@ -1616,6 +1629,12 @@ func (v *Viper) ReadInConfig() error {
 func MergeInConfig() error { return v.MergeInConfig() }
 
 // MergeInConfig merges a new configuration with an existing config.
+//
+// A reload is treated as a new configuration generation. Keys from the previous
+// generation that are absent from the reloaded file are recorded as deleted and
+// do not fall through to key/value stores or defaults. Explicit higher-priority
+// overrides, flags, and environment variables still take precedence. A key that
+// appears again in a later reload clears its deletion marker.
 func (v *Viper) MergeInConfig() error {
 	v.logger.Info("attempting to merge in config file")
 	filename, err := v.getConfigFile()
@@ -1632,7 +1651,12 @@ func (v *Viper) MergeInConfig() error {
 		return err
 	}
 
-	return v.MergeConfig(bytes.NewReader(file))
+	config := make(map[string]any)
+	if err := v.unmarshalReader(bytes.NewReader(file), config); err != nil {
+		return err
+	}
+
+	return v.mergeConfigMap(config, true)
 }
 
 // ReadConfig will read a configuration file, setting existing keys to nil if the
@@ -1650,6 +1674,7 @@ func (v *Viper) ReadConfig(in io.Reader) error {
 	}
 
 	v.config = config
+	v.deletedConfigKeys = make(map[string]struct{})
 
 	return nil
 }
@@ -1675,12 +1700,75 @@ func MergeConfigMap(cfg map[string]any) error { return v.MergeConfigMap(cfg) }
 // MergeConfigMap merges the configuration from the map given with an existing config.
 // Note that the map given may be modified.
 func (v *Viper) MergeConfigMap(cfg map[string]any) error {
+	return v.mergeConfigMap(cfg, false)
+}
+
+func (v *Viper) mergeConfigMap(cfg map[string]any, trackDeletedKeys bool) error {
 	if v.config == nil {
 		v.config = make(map[string]any)
 	}
 	insensitiviseMap(cfg)
+	if trackDeletedKeys {
+		v.reconcileDeletedConfigKeys(cfg)
+	}
 	mergeMaps(cfg, v.config, nil)
 	return nil
+}
+
+// reconcileDeletedConfigKeys records the paths that the loaded generation no
+// longer contains. Tombstones use a dedicated set rather than nil values so
+// that explicit Set(key, nil) entries remain distinguishable.
+func (v *Viper) reconcileDeletedConfigKeys(cfg map[string]any) {
+	if v.deletedConfigKeys == nil {
+		v.deletedConfigKeys = make(map[string]struct{})
+	}
+
+	for _, path := range missingConfigRoots(v.config, cfg, nil, v.keyDelim) {
+		v.deletedConfigKeys[strings.ToLower(path)] = struct{}{}
+	}
+
+	// A path present in the new generation revives its ancestor sections.
+	for _, path := range collectConfigPaths(cfg, nil, v.keyDelim) {
+		for _, ancestor := range configPathAncestors(path, v.keyDelim) {
+			delete(v.deletedConfigKeys, strings.ToLower(ancestor))
+		}
+	}
+
+	// Remove the omitted subtrees from the live config and prune empty maps
+	// that traversal helpers may have left behind.
+	for path := range v.deletedConfigKeys {
+		deleteDeepKey(v.config, strings.Split(path, v.keyDelim))
+	}
+}
+
+func (v *Viper) isDeletedConfigPath(path []string) bool {
+	return v.isDeletedConfigKey(strings.Join(path, v.keyDelim))
+}
+
+func (v *Viper) isDeletedConfigKey(key string) bool {
+	if len(v.deletedConfigKeys) == 0 {
+		return false
+	}
+
+	key = strings.ToLower(key)
+	if v.keyDelim == "" {
+		_, deleted := v.deletedConfigKeys[key]
+		return deleted
+	}
+
+	for candidate := key; candidate != ""; {
+		if _, deleted := v.deletedConfigKeys[candidate]; deleted {
+			return true
+		}
+
+		index := strings.LastIndex(candidate, v.keyDelim)
+		if index < 0 {
+			return false
+		}
+		candidate = candidate[:index]
+	}
+
+	return false
 }
 
 // WriteConfig writes the current configuration to a file.
@@ -1974,9 +2062,9 @@ func (v *Viper) AllKeys() []string {
 	m = v.flattenAndMergeMap(m, v.override, "")
 	m = v.mergeFlatMap(m, castMapFlagToMapInterface(v.pflags))
 	m = v.mergeFlatMap(m, castMapStringSliceToMapInterface(v.env))
-	m = v.flattenAndMergeMap(m, v.config, "")
-	m = v.flattenAndMergeMap(m, v.kvstore, "")
-	m = v.flattenAndMergeMap(m, v.defaults, "")
+	m = v.flattenAndMergeDeletedAwareMap(m, v.config, "")
+	m = v.flattenAndMergeDeletedAwareMap(m, v.kvstore, "")
+	m = v.flattenAndMergeDeletedAwareMap(m, v.defaults, "")
 
 	// convert set of paths to list
 	a := make([]string, 0, len(m))
@@ -1994,6 +2082,14 @@ func (v *Viper) AllKeys() []string {
 //
 // The resulting set of paths is merged to the given shadow set at the same time.
 func (v *Viper) flattenAndMergeMap(shadow map[string]bool, m map[string]any, prefix string) map[string]bool {
+	return v.flattenAndMergeMapInto(shadow, m, prefix, false)
+}
+
+func (v *Viper) flattenAndMergeDeletedAwareMap(shadow map[string]bool, m map[string]any, prefix string) map[string]bool {
+	return v.flattenAndMergeMapInto(shadow, m, prefix, true)
+}
+
+func (v *Viper) flattenAndMergeMapInto(shadow map[string]bool, m map[string]any, prefix string, respectDeletedKeys bool) map[string]bool {
 	if shadow != nil && prefix != "" && shadow[prefix] {
 		// prefix is shadowed => nothing more to flatten
 		return shadow
@@ -2008,6 +2104,10 @@ func (v *Viper) flattenAndMergeMap(shadow map[string]bool, m map[string]any, pre
 	}
 	for k, val := range m {
 		fullKey := prefix + k
+		canonicalKey := strings.ToLower(fullKey)
+		if respectDeletedKeys && v.isDeletedConfigKey(canonicalKey) {
+			continue
+		}
 		switch val := val.(type) {
 		case map[string]any:
 			m2 = val
@@ -2015,11 +2115,11 @@ func (v *Viper) flattenAndMergeMap(shadow map[string]bool, m map[string]any, pre
 			m2 = cast.ToStringMap(val)
 		default:
 			// immediate value
-			shadow[strings.ToLower(fullKey)] = true
+			shadow[canonicalKey] = true
 			continue
 		}
 		// recursively merge to shadow map
-		shadow = v.flattenAndMergeMap(shadow, m2, fullKey)
+		shadow = v.flattenAndMergeMapInto(shadow, m2, fullKey, respectDeletedKeys)
 	}
 	return shadow
 }

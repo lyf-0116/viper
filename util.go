@@ -209,3 +209,113 @@ func deepSearch(m map[string]any, path []string) map[string]any {
 	}
 	return m
 }
+
+func asStringMap(value any) (map[string]any, bool) {
+	switch m := value.(type) {
+	case map[string]any:
+		return m, true
+	case map[any]any:
+		return cast.ToStringMap(m), true
+	default:
+		return nil, false
+	}
+}
+
+// missingConfigRoots returns the canonical paths of the highest-level keys in
+// oldConfig that are absent from newConfig. When both sides contain maps at
+// the same path, the comparison continues recursively.
+func missingConfigRoots(oldConfig, newConfig map[string]any, prefix []string, delimiter string) []string {
+	var missing []string
+
+	for oldKey, oldValue := range oldConfig {
+		oldKey = strings.ToLower(oldKey)
+		path := append(append([]string{}, prefix...), oldKey)
+		canonicalPath := strings.Join(path, delimiter)
+
+		newKey := keyExists(oldKey, newConfig)
+		if newKey == "" {
+			missing = append(missing, canonicalPath)
+			continue
+		}
+
+		oldMap, oldIsMap := asStringMap(oldValue)
+		newMap, newIsMap := asStringMap(newConfig[newKey])
+		if oldIsMap && newIsMap {
+			missing = append(missing, missingConfigRoots(oldMap, newMap, path, delimiter)...)
+		}
+	}
+
+	return missing
+}
+
+// collectConfigPaths returns every canonical map and leaf path in config.
+func collectConfigPaths(config map[string]any, prefix []string, delimiter string) []string {
+	var paths []string
+
+	for key, value := range config {
+		key = strings.ToLower(key)
+		path := append(append([]string{}, prefix...), key)
+		paths = append(paths, strings.Join(path, delimiter))
+
+		if child, ok := asStringMap(value); ok {
+			paths = append(paths, collectConfigPaths(child, path, delimiter)...)
+		}
+	}
+
+	return paths
+}
+
+func configPathAncestors(path, delimiter string) []string {
+	parts := strings.Split(path, delimiter)
+	ancestors := make([]string, 0, len(parts))
+
+	for i := 1; i <= len(parts); i++ {
+		ancestors = append(ancestors, strings.Join(parts[:i], delimiter))
+	}
+
+	return ancestors
+}
+
+// deleteDeepKey removes path from root and deletes intermediate maps that become
+// empty. Unlike deepSearch, it never creates missing map shells.
+func deleteDeepKey(root map[string]any, path []string) {
+	if len(path) == 0 {
+		return
+	}
+
+	current := root
+	parents := make([]map[string]any, 0, len(path)-1)
+	parentKeys := make([]string, 0, len(path)-1)
+
+	for _, key := range path[:len(path)-1] {
+		value, ok := current[key]
+		if !ok {
+			return
+		}
+
+		child, ok := value.(map[string]any)
+		if !ok {
+			return
+		}
+
+		parents = append(parents, current)
+		parentKeys = append(parentKeys, key)
+		current = child
+	}
+
+	delete(current, path[len(path)-1])
+
+	for i := len(parents) - 1; i >= 0; i-- {
+		parent := parents[i]
+		key := parentKeys[i]
+		value, ok := parent[key]
+		if !ok {
+			continue
+		}
+
+		child, ok := value.(map[string]any)
+		if ok && len(child) == 0 {
+			delete(parent, key)
+		}
+	}
+}
